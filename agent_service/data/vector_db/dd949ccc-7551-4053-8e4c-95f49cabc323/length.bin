@@ -1,0 +1,554 @@
+idden_states)
+
+        loss = None
+        if labels is not None:
+            # retrieve loss input_lengths from attention_mask
+            attention_mask = (
+                attention_mask if attention_mask is not None else torch.ones_like(input_values, dtype=torch.long)
+            )
+            input_lengths = self._get_feat_extract_output_lengths(attention_mask.sum(-1)).to(torch.long)
+
+            # assuming that padded tokens are filled with -100
+            # when not being attended to
+            labels_mask = labels >= 0
+            target_lengths = labels_mask.sum(-1)
+            flattened_targets = labels.masked_select(labels_mask)
+
+            # ctc_loss doesn't support fp16
+            log_probs = nn.functional.log_softmax(logits, dim=-1, dtype=torch.float32).transpose(0, 1)
+
+            with torch.backends.cudnn.flags(enabled=False):
+                loss = nn.functional.ctc_loss(
+                    log_probs,
+                    flattened_targets,
+                    input_lengths,
+                    target_lengths,
+                    blank=self.config.pad_token_id,
+                    reduction=self.config.ctc_loss_reduction,
+                    zero_infinity=self.config.ctc_zero_infinity,
+                )
+
+        if not return_dict:
+            output = (logits,) + outputs[_HIDDEN_STATES_START_POSITION:]
+            return ((loss,) + output) if loss is not None else output
+
+        return CausalLMOutput(
+            loss=loss, logits=logits, hidden_states=outputs.hidden_states, attentions=outputs.attentions
+        )
+
+
+@auto_docstring(
+    custom_intro="""
+    Wav2Vec2Conformer Model with a sequence classification head on top (a linear layer over the pooled output) for tasks like
+    SUPERB Keyword Spotting.
+    """
+)
+class Wav2Vec2ConformerForSequenceClassification(Wav2Vec2ConformerPreTrainedModel):
+    def __init__(self, config):
+        super().__init__(config)
+
+        if hasattr(config, "add_adapter") and config.add_adapter:
+            raise ValueError(
+                "Sequence classification does not support the use of Wav2Vec2Conformer adapters (config.add_adapter=True)"
+            )
+        self.wav2vec2_conformer = Wav2Vec2ConformerModel(config)
+        num_layers = config.num_hidden_layers + 1  # transformer layers + input embeddings
+        if config.use_weighted_layer_sum:
+            self.layer_weights = nn.Parameter(torch.ones(num_layers) / num_layers)
+        self.projector = nn.Linear(config.hidden_size, config.classifier_proj_size)
+        self.classifier = nn.Linear(config.classifier_proj_size, config.num_labels)
+
+        # Initialize weights and apply final processing
+        self.post_init()
+
+    def freeze_feature_encoder(self):
+        """
+        Calling this function will disable the gradient computation for the feature encoder so that its parameter will
+        not be updated during training.
+        """
+        self.wav2vec2_conformer.feature_extractor._freeze_parameters()
+
+    def freeze_base_model(self):
+        """
+        Calling this function will disable the gradient computation for the base model so that its parameters will not
+        be updated during training. Only the classification head will be updated.
+        """
+        for param in self.wav2vec2_conformer.parameters():
+            param.requires_grad = False
+
+    @auto_docstring
+    def forward(
+        self,
+        input_values: Optional[torch.Tensor],
+        attention_mask: Optional[torch.Tensor] = None,
+        output_attentions: Optional[bool] = None,
+        output_hidden_states: Optional[bool] = None,
+        return_dict: Optional[bool] = None,
+        labels: Optional[torch.Tensor] = None,
+    ) -> Union[tuple, SequenceClassifierOutput]:
+        r"""
+        input_values (`torch.FloatTensor` of shape `(batch_size, sequence_length)`):
+            Float values of input raw speech waveform. Values can be obtained by loading a `.flac` or `.wav` audio file
+            into an array of type `list[float]` or a `numpy.ndarray`, *e.g.* via the soundfile library (`pip install
+            soundfile`). To prepare the array into `input_values`, the [`AutoProcessor`] should be used for padding and
+            conversion into a tensor of type `torch.FloatTensor`. See [`Wav2Vec2ConformerProcessor.__call__`] for details.
+        labels (`torch.LongTensor` of shape `(batch_size,)`, *optional*):
+            Labels for computing the sequence classification/regression loss. Indices should be in `[0, ...,
+            config.num_labels - 1]`. If `config.num_labels == 1` a regression loss is computed (Mean-Square loss), If
+            `config.num_labels > 1` a classification loss is computed (Cross-Entropy).
+        """
+
+        return_dict = return_dict if return_dict is not None else self.config.use_return_dict
+        output_hidden_states = True if self.config.use_weighted_layer_sum else output_hidden_states
+
+        outputs = self.wav2vec2_conformer(
+            input_values,
+            attention_mask=attention_mask,
+            output_attentions=output_attentions,
+            output_hidden_states=output_hidden_states,
+            return_dict=return_dict,
+        )
+
+        if self.config.use_weighted_layer_sum:
+            hidden_states = outputs[_HIDDEN_STATES_START_POSITION]
+            hidden_states = torch.stack(hidden_states, dim=1)
+            norm_weights = nn.functional.softmax(self.layer_weights, dim=-1)
+            hidden_states = (hidden_states * norm_weights.view(-1, 1, 1)).sum(dim=1)
+        else:
+            hidden_states = outputs[0]
+
+        hidden_states = self.projector(hidden_states)
+        if attention_mask is None:
+            pooled_output = hidden_states.mean(dim=1)
+        else:
+            padding_mask = self._get_feature_vector_attention_mask(hidden_states.shape[1], attention_mask)
+            expand_padding_mask = padding_mask.unsqueeze(-1).repeat(1, 1, hidden_states.shape[2])
+            hidden_states[~expand_padding_mask] = 0.0
+            pooled_output = hidden_states.sum(dim=1) / padding_mask.sum(dim=1).view(-1, 1)
+
+        logits = self.classifier(pooled_output)
+
+        loss = None
+        if labels is not None:
+            loss_fct = CrossEntropyLoss()
+            loss = loss_fct(logits.view(-1, self.config.num_labels), labels.view(-1))
+
+        if not return_dict:
+            output = (logits,) + outputs[_HIDDEN_STATES_START_POSITION:]
+            return ((loss,) + output) if loss is not None else output
+
+        return SequenceClassifierOutput(
+            loss=loss,
+            logits=logits,
+            hidden_states=outputs.hidden_states,
+            attentions=outputs.attentions,
+        )
+
+
+@auto_docstring
+class Wav2Vec2ConformerForAudioFrameClassification(Wav2Vec2ConformerPreTrainedModel):
+    def __init__(self, config):
+        super().__init__(config)
+
+        if hasattr(config, "add_adapter") and config.add_adapter:
+            raise ValueError(
+                "Audio frame classification does not support the use of Wav2Vec2Conformer adapters (config.add_adapter=True)"
+            )
+        self.wav2vec2_conformer = Wav2Vec2ConformerModel(config)
+        num_layers = config.num_hidden_layers + 1  # transformer layers + input embeddings
+        if config.use_weighted_layer_sum:
+            self.layer_weights = nn.Parameter(torch.ones(num_layers) / num_layers)
+        self.classifier = nn.Linear(config.hidden_size, config.num_labels)
+        self.num_labels = config.num_labels
+
+        self.init_weights()
+
+    def freeze_feature_encoder(self):
+        """
+        Calling this function will disable the gradient computation for the feature encoder so that its parameter will
+        not be updated during training.
+        """
+        self.wav2vec2_conformer.feature_extractor._freeze_parameters()
+
+    def freeze_base_model(self):
+        """
+        Calling this function will disable the gradient computation for the base model so that its parameters will not
+        be updated during training. Only the classification head will be updated.
+        """
+        for param in self.wav2vec2_conformer.parameters():
+            param.requires_grad = False
+
+    @auto_docstring
+    def forward(
+        self,
+        input_values: Optional[torch.Tensor],
+        attention_mask: Optional[torch.Tensor] = None,
+        labels: Optional[torch.Tensor] = None,
+        output_attentions: Optional[bool] = None,
+        output_hidden_states: Optional[bool] = None,
+        return_dict: Optional[bool] = None,
+    ) -> Union[tuple, TokenClassifierOutput]:
+        r"""
+        input_values (`torch.FloatTensor` of shape `(batch_size, sequence_length)`):
+            Float values of input raw speech waveform. Values can be obtained by loading a `.flac` or `.wav` audio file
+            into an array of type `list[float]` or a `numpy.ndarray`, *e.g.* via the soundfile library (`pip install
+            soundfile`). To prepare the array into `input_values`, the [`AutoProcessor`] should be used for padding and
+            conversion into a tensor of type `torch.FloatTensor`. See [`Wav2Vec2ConformerProcessor.__call__`] for details.
+        labels (`torch.LongTensor` of shape `(batch_size,)`, *optional*):
+            Labels for computing the sequence classification/regression loss. Indices should be in `[0, ...,
+            config.num_labels - 1]`. If `config.num_labels == 1` a regression loss is computed (Mean-Square loss), If
+            `config.num_labels > 1` a classification loss is computed (Cross-Entropy).
+        """
+
+        return_dict = return_dict if return_dict is not None else self.config.use_return_dict
+        output_hidden_states = True if self.config.use_weighted_layer_sum else output_hidden_states
+
+        outputs = self.wav2vec2_conformer(
+            input_values,
+            attention_mask=attention_mask,
+            output_attentions=output_attentions,
+            output_hidden_states=output_hidden_states,
+            return_dict=return_dict,
+        )
+
+        if self.config.use_weighted_layer_sum:
+            hidden_states = outputs[_HIDDEN_STATES_START_POSITION]
+            hidden_states = torch.stack(hidden_states, dim=1)
+            norm_weights = nn.functional.softmax(self.layer_weights, dim=-1)
+            hidden_states = (hidden_states * norm_weights.view(-1, 1, 1)).sum(dim=1)
+        else:
+            hidden_states = outputs[0]
+
+        logits = self.classifier(hidden_states)
+
+        loss = None
+        if labels is not None:
+            loss_fct = CrossEntropyLoss()
+            loss = loss_fct(logits.view(-1, self.num_labels), torch.argmax(labels.view(-1, self.num_labels), axis=1))
+
+        if not return_dict:
+            output = (logits,) + outputs[_HIDDEN_STATES_START_POSITION:]
+            return output
+
+        return TokenClassifierOutput(
+            loss=loss,
+            logits=logits,
+            hidden_states=outputs.hidden_states,
+            attentions=outputs.attentions,
+        )
+
+
+class AMSoftmaxLoss(nn.Module):
+    def __init__(self, input_dim, num_labels, scale=30.0, margin=0.4):
+        super().__init__()
+        self.scale = scale
+        self.margin = margin
+        self.num_labels = num_labels
+        self.weight = nn.Parameter(torch.randn(input_dim, num_labels), requires_grad=True)
+        self.loss = nn.CrossEntropyLoss()
+
+    def forward(self, hidden_states, labels):
+        labels = labels.flatten()
+        weight = nn.functional.normalize(self.weight, dim=0)
+        hidden_states = nn.functional.normalize(hidden_states, dim=1)
+        cos_theta = torch.mm(hidden_states, weight)
+        psi = cos_theta - self.margin
+
+        onehot = nn.functional.one_hot(labels, self.num_labels)
+        logits = self.scale * torch.where(onehot.bool(), psi, cos_theta)
+        loss = self.loss(logits, labels)
+
+        return loss
+
+
+class TDNNLayer(nn.Module):
+    def __init__(self, config, layer_id=0):
+        super().__init__()
+        self.in_conv_dim = config.tdnn_dim[layer_id - 1] if layer_id > 0 else config.tdnn_dim[layer_id]
+        self.out_conv_dim = config.tdnn_dim[layer_id]
+        self.kernel_size = config.tdnn_kernel[layer_id]
+        self.dilation = config.tdnn_dilation[layer_id]
+
+        self.kernel = nn.Linear(self.in_conv_dim * self.kernel_size, self.out_conv_dim)
+        self.activation = nn.ReLU()
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        if is_peft_available():
+            from peft.tuners.lora import LoraLayer
+
+        if is_peft_available():
+            if isinstance(self.kernel, LoraLayer):
+                warnings.warn(
+                    "Detected LoRA on TDNNLayer. LoRA weights won't be applied due to optimization. "
+                    "You should exclude TDNNLayer from LoRA's target modules.",
+                )
+
+        # for backward compatibility, we keep nn.Linear but call F.conv1d for speed up
+        hidden_states = hidden_states.transpose(1, 2)
+        weight = self.kernel.weight.view(self.out_conv_dim, self.kernel_size, self.in_conv_dim).transpose(1, 2)
+        hidden_states = nn.functional.conv1d(hidden_states, weight, self.kernel.bias, dilation=self.dilation)
+        hidden_states = hidden_states.transpose(1, 2)
+
+        hidden_states = self.activation(hidden_states)
+        return hidden_states
+
+
+@auto_docstring(
+    custom_intro="""
+    Wav2Vec2Conformer Model with an XVector feature extraction head on top for tasks like Speaker Verification.
+    """
+)
+class Wav2Vec2ConformerForXVector(Wav2Vec2ConformerPreTrainedModel):
+    def __init__(self, config):
+        super().__init__(config)
+
+        self.wav2vec2_conformer = Wav2Vec2ConformerModel(config)
+        num_layers = config.num_hidden_layers + 1  # transformer layers + input embeddings
+        if config.use_weighted_layer_sum:
+            self.layer_weights = nn.Parameter(torch.ones(num_layers) / num_layers)
+        self.projector = nn.Linear(config.hidden_size, config.tdnn_dim[0])
+
+        tdnn_layers = [TDNNLayer(config, i) for i in range(len(config.tdnn_dim))]
+        self.tdnn = nn.ModuleList(tdnn_layers)
+
+        self.feature_extractor = nn.Linear(config.tdnn_dim[-1] * 2, config.xvector_output_dim)
+        self.classifier = nn.Linear(config.xvector_output_dim, config.xvector_output_dim)
+
+        self.objective = AMSoftmaxLoss(config.xvector_output_dim, config.num_labels)
+
+        self.init_weights()
+
+    def freeze_feature_encoder(self):
+        """
+        Calling this function will disable the gradient computation for the feature encoder so that its parameter will
+        not be updated during training.
+        """
+        self.wav2vec2_conformer.feature_extractor._freeze_parameters()
+
+    def freeze_base_model(self):
+        """
+        Calling this function will disable the gradient computation for the base model so that its parameters will not
+        be updated during training. Only the classification head will be updated.
+        """
+        for param in self.wav2vec2_conformer.parameters():
+            param.requires_grad = False
+
+    def _get_tdnn_output_lengths(self, input_lengths: Union[torch.LongTensor, int]):
+        """
+        Computes the output length of the TDNN layers
+        """
+
+        def _conv_out_length(input_length, kernel_size, stride):
+            # 1D convolutional layer output length formula taken
+            # from https://pytorch.org/docs/stable/generated/torch.nn.Conv1d.html
+            return (input_length - kernel_size) // stride + 1
+
+        for kernel_size in self.config.tdnn_kernel:
+            input_lengths = _conv_out_length(input_lengths, kernel_size, 1)
+
+        return input_lengths
+
+    @auto_docstring
+    def forward(
+        self,
+        input_values: Optional[torch.Tensor],
+        attention_mask: Optional[torch.Tensor] = None,
+        output_attentions: Optional[bool] = None,
+        output_hidden_states: Optional[bool] = None,
+        return_dict: Optional[bool] = None,
+        labels: Optional[torch.Tensor] = None,
+    ) -> Union[tuple, XVectorOutput]:
+        r"""
+        input_values (`torch.FloatTensor` of shape `(batch_size, sequence_length)`):
+            Float values of input raw speech waveform. Values can be obtained by loading a `.flac` or `.wav` audio file
+            into an array of type `list[float]` or a `numpy.ndarray`, *e.g.* via the soundfile library (`pip install
+            soundfile`). To prepare the array into `input_values`, the [`AutoProcessor`] should be used for padding and
+            conversion into a tensor of type `torch.FloatTensor`. See [`Wav2Vec2ConformerProcessor.__call__`] for details.
+        labels (`torch.LongTensor` of shape `(batch_size,)`, *optional*):
+            Labels for computing the sequence classification/regression loss. Indices should be in `[0, ...,
+            config.num_labels - 1]`. If `config.num_labels == 1` a regression loss is computed (Mean-Square loss), If
+            `config.num_labels > 1` a classification loss is computed (Cross-Entropy).
+        """
+
+        return_dict = return_dict if return_dict is not None else self.config.use_return_dict
+        output_hidden_states = True if self.config.use_weighted_layer_sum else output_hidden_states
+
+        outputs = self.wav2vec2_conformer(
+            input_values,
+            attention_mask=attention_mask,
+            output_attentions=output_attentions,
+            output_hidden_states=output_hidden_states,
+            return_dict=return_dict,
+        )
+
+        if self.config.use_weighted_layer_sum:
+            hidden_states = outputs[_HIDDEN_STATES_START_POSITION]
+            hidden_states = torch.stack(hidden_states, dim=1)
+            norm_weights = nn.functional.softmax(self.layer_weights, dim=-1)
+            hidden_states = (hidden_states * norm_weights.view(-1, 1, 1)).sum(dim=1)
+        else:
+            hidden_states = outputs[0]
+
+        hidden_states = self.projector(hidden_states)
+
+        for tdnn_layer in self.tdnn:
+            hidden_states = tdnn_layer(hidden_states)
+
+        # Statistic Pooling
+        if attention_mask is None:
+            mean_features = hidden_states.mean(dim=1)
+            std_features = hidden_states.std(dim=1)
+        else:
+            feat_extract_output_lengths = self._get_feat_extract_output_lengths(attention_mask.sum(dim=1))
+            tdnn_output_lengths = self._get_tdnn_output_lengths(feat_extract_output_lengths)
+            mean_features = []
+            std_features = []
+            for i, length in enumerate(tdnn_output_lengths):
+                mean_features.append(hidden_states[i, :length].mean(dim=0))
+                std_features.append(hidden_states[i, :length].std(dim=0))
+            mean_features = torch.stack(mean_features)
+            std_features = torch.stack(std_features)
+        statistic_pooling = torch.cat([mean_features, std_features], dim=-1)
+
+        output_embeddings = self.feature_extractor(statistic_pooling)
+        logits = self.classifier(output_embeddings)
+
+        loss = None
+        if labels is not None:
+            loss = self.objective(logits, labels)
+
+        if not return_dict:
+            output = (logits, output_embeddings) + outputs[_HIDDEN_STATES_START_POSITION:]
+            return ((loss,) + output) if loss is not None else output
+
+        return XVectorOutput(
+            loss=loss,
+            logits=logits,
+            embeddings=output_embeddings,
+            hidden_states=outputs.hidden_states,
+            attentions=outputs.attentions,
+        )
+
+
+__all__ = [
+    "Wav2Vec2ConformerForAudioFrameClassification",
+    "Wav2Vec2ConformerForCTC",
+    "Wav2Vec2ConformerForPreTraining",
+    "Wav2Vec2ConformerForSequenceClassification",
+    "Wav2Vec2ConformerForXVector",
+    "Wav2Vec2ConformerModel",
+    "Wav2Vec2ConformerPreTrainedModel",
+]
+      =       N   o   n   e   ,   
+                                   o   u   t   p   u   t   _   a   t   t   e   n   t   i   o   n   s   :       O   p   t   i   o   n   a   l   [   b   o   o   l   ]       =       N   o   n   e   ,   
+                                   o   u   t   p   u   t   _   h   i   d   d   e   n   _   s   t   a   t   e   s   :       O   p   t   i   o   n   a   l   [   b   o   o   l   ]       =       N   o   n   e   ,   
+                                   c   a   c   h   e   _   p   o   s   i   t   i   o   n   :       O   p   t   i   o   n   a   l   [   t   o   r   c   h   .   L   o   n   g   T   e   n   s   o   r   ]       =       N   o   n   e   ,   
+                                   l   o   g   i   t   s   _   t   o   _   k   e   e   p   :       U   n   i   o   n   [   i   n   t   ,       t   o   r   c   h   .   T   e   n   s   o   r   ]       =       0   ,   
+                                   *   *   k   w   a   r   g   s   :       U   n   p   a   c   k   [   K   w   a   r   g   s   F   o   r   C   a   u   s   a   l   L   M   ]   ,   
+                   )       -   >       C   a   u   s   a   l   L   M   O   u   t   p   u   t   W   i   t   h   P   a   s   t   :   
+                                   r   "   "   "   
+                                   l   a   b   e   l   s       (   `   t   o   r   c   h   .   L   o   n   g   T   e   n   s   o   r   `       o   f       s   h   a   p   e       `   (   b   a   t   c   h   _   s   i   z   e   ,       s   e   q   u   e   n   c   e   _   l   e   n   g   t   h   )   `   ,       *   o   p   t   i   o   n   a   l   *   )   :   
+                                                   L   a   b   e   l   s       f   o   r       c   o   m   p   u   t   i   n   g       t   h   e       m   a   s   k   e   d       l   a   n   g   u   a   g   e       m   o   d   e   l   i   n   g       l   o   s   s   .       I   n   d   i   c   e   s       s   h   o   u   l   d       e   i   t   h   e   r       b   e       i   n       `   [   0   ,       .   .   .   ,   
+                                                   c   o   n   f   i   g   .   v   o   c   a   b   _   s   i   z   e   ]   `       o   r       -   1   0   0       (   s   e   e       `   i   n   p   u   t   _   i   d   s   `       d   o   c   s   t   r   i   n   g   )   .       T   o   k   e   n   s       w   i   t   h       i   n   d   i   c   e   s       s   e   t       t   o       `   -   1   0   0   `       a   r   e       i   g   n   o   r   e   d   
+                                                   (   m   a   s   k   e   d   )   ,       t   h   e       l   o   s   s       i   s       o   n   l   y       c   o   m   p   u   t   e   d       f   o   r       t   h   e       t   o   k   e   n   s       w   i   t   h       l   a   b   e   l   s       i   n       `   [   0   ,       .   .   .   ,       c   o   n   f   i   g   .   v   o   c   a   b   _   s   i   z   e   ]   `   .   
+   
+                                   E   x   a   m   p   l   e   :   
+   
+                                   `   `   `   p   y   t   h   o   n   
+                                   >   >   >       f   r   o   m       t   r   a   n   s   f   o   r   m   e   r   s       i   m   p   o   r   t       A   u   t   o   T   o   k   e   n   i   z   e   r   ,       S   t   a   r   c   o   d   e   r   2   F   o   r   C   a   u   s   a   l   L   M   
+   
+                                   >   >   >       m   o   d   e   l       =       S   t   a   r   c   o   d   e   r   2   F   o   r   C   a   u   s   a   l   L   M   .   f   r   o   m   _   p   r   e   t   r   a   i   n   e   d   (   "   m   e   t   a   -   s   t   a   r   c   o   d   e   r   2   /   S   t   a   r   c   o   d   e   r   2   -   2   -   7   b   -   h   f   "   )   
+                                   >   >   >       t   o   k   e   n   i   z   e   r       =       A   u   t   o   T   o   k   e   n   i   z   e   r   .   f   r   o   m   _   p   r   e   t   r   a   i   n   e   d   (   "   m   e   t   a   -   s   t   a   r   c   o   d   e   r   2   /   S   t   a   r   c   o   d   e   r   2   -   2   -   7   b   -   h   f   "   )   
+   
+                                   >   >   >       p   r   o   m   p   t       =       "   H   e   y   ,       a   r   e       y   o   u       c   o   n   s   c   i   o   u   s   ?       C   a   n       y   o   u       t   a   l   k       t   o       m   e   ?   "   
+                                   >   >   >       i   n   p   u   t   s       =       t   o   k   e   n   i   z   e   r   (   p   r   o   m   p   t   ,       r   e   t   u   r   n   _   t   e   n   s   o   r   s   =   "   p   t   "   )   
+   
+                                   >   >   >       #       G   e   n   e   r   a   t   e   
+                                   >   >   >       g   e   n   e   r   a   t   e   _   i   d   s       =       m   o   d   e   l   .   g   e   n   e   r   a   t   e   (   i   n   p   u   t   s   .   i   n   p   u   t   _   i   d   s   ,       m   a   x   _   l   e   n   g   t   h   =   3   0   )   
+                                   >   >   >       t   o   k   e   n   i   z   e   r   .   b   a   t   c   h   _   d   e   c   o   d   e   (   g   e   n   e   r   a   t   e   _   i   d   s   ,       s   k   i   p   _   s   p   e   c   i   a   l   _   t   o   k   e   n   s   =   T   r   u   e   ,       c   l   e   a   n   _   u   p   _   t   o   k   e   n   i   z   a   t   i   o   n   _   s   p   a   c   e   s   =   F   a   l   s   e   )   [   0   ]   
+                                   "   H   e   y   ,       a   r   e       y   o   u       c   o   n   s   c   i   o   u   s   ?       C   a   n       y   o   u       t   a   l   k       t   o       m   e   ?   \   n   I   '   m       n   o   t       c   o   n   s   c   i   o   u   s   ,       b   u   t       I       c   a   n       t   a   l   k       t   o       y   o   u   .   "   
+                                   `   `   `   "   "   "   
+                                   o   u   t   p   u   t   _   a   t   t   e   n   t   i   o   n   s       =       o   u   t   p   u   t   _   a   t   t   e   n   t   i   o   n   s       i   f       o   u   t   p   u   t   _   a   t   t   e   n   t   i   o   n   s       i   s       n   o   t       N   o   n   e       e   l   s   e       s   e   l   f   .   c   o   n   f   i   g   .   o   u   t   p   u   t   _   a   t   t   e   n   t   i   o   n   s   
+                                   o   u   t   p   u   t   _   h   i   d   d   e   n   _   s   t   a   t   e   s       =       (   
+                                                   o   u   t   p   u   t   _   h   i   d   d   e   n   _   s   t   a   t   e   s       i   f       o   u   t   p   u   t   _   h   i   d   d   e   n   _   s   t   a   t   e   s       i   s       n   o   t       N   o   n   e       e   l   s   e       s   e   l   f   .   c   o   n   f   i   g   .   o   u   t   p   u   t   _   h   i   d   d   e   n   _   s   t   a   t   e   s   
+                                   )   
+   
+                                   #       d   e   c   o   d   e   r       o   u   t   p   u   t   s       c   o   n   s   i   s   t   s       o   f       (   d   e   c   _   f   e   a   t   u   r   e   s   ,       l   a   y   e   r   _   s   t   a   t   e   ,       d   e   c   _   h   i   d   d   e   n   ,       d   e   c   _   a   t   t   n   )   
+                                   o   u   t   p   u   t   s   :       B   a   s   e   M   o   d   e   l   O   u   t   p   u   t   W   i   t   h   P   a   s   t       =       s   e   l   f   .   m   o   d   e   l   (   
+                                                   i   n   p   u   t   _   i   d   s   =   i   n   p   u   t   _   i   d   s   ,   
+                                                   a   t   t   e   n   t   i   o   n   _   m   a   s   k   =   a   t   t   e   n   t   i   o   n   _   m   a   s   k   ,   
+                                                   p   o   s   i   t   i   o   n   _   i   d   s   =   p   o   s   i   t   i   o   n   _   i   d   s   ,   
+                                                   p   a   s   t   _   k   e   y   _   v   a   l   u   e   s   =   p   a   s   t   _   k   e   y   _   v   a   l   u   e   s   ,   
+                                                   i   n   p   u   t   s   _   e   m   b   e   d   s   =   i   n   p   u   t   s   _   e   m   b   e   d   s   ,   
+                                                   u   s   e   _   c   a   c   h   e   =   u   s   e   _   c   a   c   h   e   ,   
+                                                   o   u   t   p   u   t   _   a   t   t   e   n   t   i   o   n   s   =   o   u   t   p   u   t   _   a   t   t   e   n   t   i   o   n   s   ,   
+                                                   o   u   t   p   u   t   _   h   i   d   d   e   n   _   s   t   a   t   e   s   =   o   u   t   p   u   t   _   h   i   d   d   e   n   _   s   t   a   t   e   s   ,   
+                                                   c   a   c   h   e   _   p   o   s   i   t   i   o   n   =   c   a   c   h   e   _   p   o   s   i   t   i   o   n   ,   
+                                                   *   *   k   w   a   r   g   s   ,   
+                                   )   
+   
+                                   h   i   d   d   e   n   _   s   t   a   t   e   s       =       o   u   t   p   u   t   s   .   l   a   s   t   _   h   i   d   d   e   n   _   s   t   a   t   e   
+                                   #       O   n   l   y       c   o   m   p   u   t   e       n   e   c   e   s   s   a   r   y       l   o   g   i   t   s   ,       a   n   d       d   o       n   o   t       u   p   c   a   s   t       t   h   e   m       t   o       f   l   o   a   t       i   f       w   e       a   r   e       n   o   t       c   o   m   p   u   t   i   n   g       t   h   e       l   o   s   s   
+                                   s   l   i   c   e   _   i   n   d   i   c   e   s       =       s   l   i   c   e   (   -   l   o   g   i   t   s   _   t   o   _   k   e   e   p   ,       N   o   n   e   )       i   f       i   s   i   n   s   t   a   n   c   e   (   l   o   g   i   t   s   _   t   o   _   k   e   e   p   ,       i   n   t   )       e   l   s   e       l   o   g   i   t   s   _   t   o   _   k   e   e   p   
+                                   l   o   g   i   t   s       =       s   e   l   f   .   l   m   _   h   e   a   d   (   h   i   d   d   e   n   _   s   t   a   t   e   s   [   :   ,       s   l   i   c   e   _   i   n   d   i   c   e   s   ,       :   ]   )   
+   
+                                   l   o   s   s       =       N   o   n   e   
+                                   i   f       l   a   b   e   l   s       i   s       n   o   t       N   o   n   e   :   
+                                                   l   o   s   s       =       s   e   l   f   .   l   o   s   s   _   f   u   n   c   t   i   o   n   (   l   o   g   i   t   s   =   l   o   g   i   t   s   ,       l   a   b   e   l   s   =   l   a   b   e   l   s   ,       v   o   c   a   b   _   s   i   z   e   =   s   e   l   f   .   c   o   n   f   i   g   .   v   o   c   a   b   _   s   i   z   e   ,       *   *   k   w   a   r   g   s   )   
+   
+                                   r   e   t   u   r   n       C   a   u   s   a   l   L   M   O   u   t   p   u   t   W   i   t   h   P   a   s   t   (   
+                                                   l   o   s   s   =   l   o   s   s   ,   
+                                                   l   o   g   i   t   s   =   l   o   g   i   t   s   ,   
+                                                   p   a   s   t   _   k   e   y   _   v   a   l   u   e   s   =   o   u   t   p   u   t   s   .   p   a   s   t   _   k   e   y   _   v   a   l   u   e   s   ,   
+                                                   h   i   d   d   e   n   _   s   t   a   t   e   s   =   o   u   t   p   u   t   s   .   h   i   d   d   e   n   _   s   t   a   t   e   s   ,   
+                                                   a   t   t   e   n   t   i   o   n   s   =   o   u   t   p   u   t   s   .   a   t   t   e   n   t   i   o   n   s   ,   
+                                   )   
+   
+   
+   @   a   u   t   o   _   d   o   c   s   t   r   i   n   g   (   
+                   c   u   s   t   o   m   _   i   n   t   r   o   =   "   "   "   
+                   T   h   e       S   t   a   r   c   o   d   e   r   2       M   o   d   e   l       t   r   a   n   s   f   o   r   m   e   r       w   i   t   h       a       s   e   q   u   e   n   c   e       c   l   a   s   s   i   f   i   c   a   t   i   o   n       h   e   a   d       o   n       t   o   p       (   l   i   n   e   a   r       l   a   y   e   r   )   .   
+   
+                   [   `   S   t   a   r   c   o   d   e   r   2   F   o   r   S   e   q   u   e   n   c   e   C   l   a   s   s   i   f   i   c   a   t   i   o   n   `   ]       u   s   e   s       t   h   e       l   a   s   t       t   o   k   e   n       i   n       o   r   d   e   r       t   o       d   o       t   h   e       c   l   a   s   s   i   f   i   c   a   t   i   o   n   ,       a   s       o   t   h   e   r       c   a   u   s   a   l       m   o   d   e   l   s   
+                   (   e   .   g   .       G   P   T   -   2   )       d   o   .   
+   
+                   S   i   n   c   e       i   t       d   o   e   s       c   l   a   s   s   i   f   i   c   a   t   i   o   n       o   n       t   h   e       l   a   s   t       t   o   k   e   n   ,       i   t       r   e   q   u   i   r   e   s       t   o       k   n   o   w       t   h   e       p   o   s   i   t   i   o   n       o   f       t   h   e       l   a   s   t       t   o   k   e   n   .       I   f       a   
+                   `   p   a   d   _   t   o   k   e   n   _   i   d   `       i   s       d   e   f   i   n   e   d       i   n       t   h   e       c   o   n   f   i   g   u   r   a   t   i   o   n   ,       i   t       f   i   n   d   s       t   h   e       l   a   s   t       t   o   k   e   n       t   h   a   t       i   s       n   o   t       a       p   a   d   d   i   n   g       t   o   k   e   n       i   n       e   a   c   h       r   o   w   .       I   f   
+                   n   o       `   p   a   d   _   t   o   k   e   n   _   i   d   `       i   s       d   e   f   i   n   e   d   ,       i   t       s   i   m   p   l   y       t   a   k   e   s       t   h   e       l   a   s   t       v   a   l   u   e       i   n       e   a   c   h       r   o   w       o   f       t   h   e       b   a   t   c   h   .       S   i   n   c   e       i   t       c   a   n   n   o   t       g   u   e   s   s       t   h   e   
+                   p   a   d   d   i   n   g       t   o   k   e   n   s       w   h   e   n       `   i   n   p   u   t   s   _   e   m   b   e   d   s   `       a   r   e       p   a   s   s   e   d       i   n   s   t   e   a   d       o   f       `   i   n   p   u   t   _   i   d   s   `   ,       i   t       d   o   e   s       t   h   e       s   a   m   e       (   t   a   k   e       t   h   e       l   a   s   t       v   a   l   u   e       i   n   
+                   e   a   c   h       r   o   w       o   f       t   h   e       b   a   t   c   h   )   .   
+                   "   "   "   
+   )   
+   c   l   a   s   s       S   t   a   r   c   o   d   e   r   2   F   o   r   S   e   q   u   e   n   c   e   C   l   a   s   s   i   f   i   c   a   t   i   o   n   (   S   t   a   r   c   o   d   e   r   2   P   r   e   T   r   a   i   n   e   d   M   o   d   e   l   )   :   
+                   d   e   f       _   _   i   n   i   t   _   _   (   s   e   l   f   ,       c   o   n   f   i   g   )   :   
+                                   s   u   p   e   r   (   )   .   _   _   i   n   i   t   _   _   (   c   o   n   f   i   g   )   
+                                   s   e   l   f   .   n   u   m   _   l   a   b   e   l   s       =       c   o   n   f   i   g   .   n   u   m   _   l   a   b   e   l   s   
+                                   s   e   l   f   .   m   o   d   e   l       =       S   t   a   r   c   o   d   e   r   2   M   o   d   e   l   (   c   o   n   f   i   g   )   
+                                   s   e   l   f   .   s   c   o   r   e       =       n   n   .   L   i   n   e   a   r   (   c   o   n   f   i   g   .   h   i   d   d   e   n   _   s   i   z   e   ,       s   e   l   f   .   n   u   m   _   l   a   b   e   l   s   ,       b   i   a   s   =   F   a   l   s   e   )   
+   
+                                   #       I   n   i   t   i   a   l   i   z   e       w   e   i   g   h   t   s       a   n   d       a   p   p   l   y       f   i   n   a   l       p   r   o   c   e   s   s   i   n   g   
+                                   s   e   l   f   .   p   o   s   t   _   i   n   i   t   (   )   
+   
+                   d   e   f       g   e   t   _   i   n   p   u   t   _   e   m   b   e   d   d   i   n   g   s   (   s   e   l   f   )   :   
+                                   r   e   t   u   r   n       s   e   l   f   .   m   o   d   e   l   .   e   m   b   e   d   _   t   o   k   e   n   s   
+   
+                   d   e   f       s   e   t   _   i   n   p   u   t   _   e   m   b   e   d   d   i   n   g   s   (   s   e   l   f   ,       v   a   l   u   e   )   :   
+                                   s   e   l   f   .   m   o   d   e   l   .   e   m   b   e   d   _   t   o   k   e   n   s       =       v   a   l   u   e   
+   
+                   @   c   a   n   _   r   e   t   u   r   n   _   t   u   p   l   e   
+                   @   a   u   t   o   _   d   o   c   s   t   r   i   n   g   
+                   d   e   f       f   o   r   w   a   r   d   (   
+                                   s   e   l   f   ,   
+                                   i   n   p   u   t   _   i   d   s   :       O   p   t   i   o   n   a   l   [   t   o   r   c   h   .   L   o   n   g   T   e   n   s   o   r   ]       =       N   o   n   e   ,   
+                                   a   t   t   e   n   t   i   o   n   _   m   a   s   k   :       O   p   t   i   o   n   a   l   [   t   o   r   c   h   .   T   e   n   s   o   r   ]       =       N   o   n   e   ,   
+                                   p   o   s   i   t   i   o   n   _   i   d   s   :       O   p   t   i   o   n   a   l   [   t   o   r   c   h   .   L   o   n   g   T   e   n   s   o   r   ]       =       N   o   n   e   ,   
+                                   p   a   s   t   _   k   e   y   _   v   a   l   u   e   s   :       O   p   t   i   o   n   a   l   [   C   a   c   h   e   ]       =       N   o   n   e   ,   
+                                   i   n   p   u   t   s   _   e   m   b   e   d   s   :       O   p   t   i   o   n   a   l   [   t   o   r   c   h   .   F   l   o   a   t   T   e   n   s   o   r   ]       =       N   o   n   e   ,   
+                                   l   a   b   e   l   s   :       O   p   t   i   o   n   a   l   [   t   o   r   c   h   .   L   o   n   g   T   e   n   s   o   r   ]       =       N   o   n   e   ,   
+                                   u   s   e   _   c   a   c   h   e   :       O   p   t   i   o   n   a   l   [   b   o   o   l   ]       =       N   o   n   e   ,   
+                                   o   u   t   p   u   t   _   a   t   t   e   n   t   i   o   n   s   :       O   p   t   i   o   n   a   l   [   b   o   o   l   ]       =       N   o   n   e   ,   
+                                   o   u   t   p   u   t   _   h   i   d   d   e   n   _   s   t   a   t   e   s   :       O   p   t   i   o   n   a   l   [   b   o   o   l   ]       =       N   o   n   e   ,   
+                   )       -   >       S   e   q   u   e   n   c   e   C   l   a   s   s   i   f   i   e   r   O   u   t   p   u   t   W   i   t   h   P   a   s   t   :   
+                                   r   "   "   "   
+                                   l   a   b   e   l   s       (   `   t   o   r   c   h   .   L   o   n   g   T   e   n   s   o   r   `       o   f       s   h   a   p   e       `   (   b   a   t   c   h   _   s   i   z   e   ,   )   `   ,       *   o   p   t   i   o   n   a   l   *   )   :   
+                                                   
